@@ -258,3 +258,7 @@ For questions, please open an issue or contact:
 
 - Yikai Liu — `liu3307@purdue.edu`
 - Ming Chen — `chen4116@purdue.edu`
+
+## License
+
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
