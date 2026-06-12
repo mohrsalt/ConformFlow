@@ -1,0 +1,7 @@
+torch>=2.0
+pytorch_lightning>=2.0
+numpy>=1.23
+einops>=0.6
+tqdm>=4.65
+mdtraj>=1.9            # XTC / PDB trajectory I/O
+esm                    # ESM3 — provides the frozen structure encoder/decoder trunks
