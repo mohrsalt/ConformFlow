@@ -26,7 +26,7 @@ import torch
 from tqdm import tqdm
 
 from inference_utils import (
-    load_autoencoder, load_flow,
+    load_flow,
     tokenize_sequence,
     save_xtc_and_pdb,
     make_task_dir,
@@ -34,7 +34,7 @@ from inference_utils import (
 
 
 @torch.no_grad()
-def sample_and_decode(flow, decoder, seq_idx: np.ndarray,
+def sample_and_decode(flow, seq_idx: np.ndarray,
                        n_samples: int, batch_size: int,
                        device: torch.device) -> np.ndarray:
     """Returns (N, L, 3, 3) backbone coords in Å."""
@@ -48,8 +48,7 @@ def sample_and_decode(flow, decoder, seq_idx: np.ndarray,
         seq_b = seq_t.unsqueeze(0).expand(b, -1).contiguous()
         pad_b = torch.zeros(b, L, dtype=torch.bool, device=device)
         z = flow.sample(seq_b, pad_b)
-        bb = decoder.decode(z, attention_mask=~pad_b)["bb_pred"]
-        out_frames.append(bb.float().cpu().numpy())
+        out_frames.append(z.float().cpu().numpy())
         n_done += b
         pbar.update(b)
     pbar.close()
@@ -59,10 +58,8 @@ def sample_and_decode(flow, decoder, seq_idx: np.ndarray,
 def main(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    _, decoder, M_ae = load_autoencoder(args.ae_checkpoint, device)
+  
     flow, M_nf       = load_flow(args.nf_checkpoint, device)
-    if M_ae != M_nf:
-        raise ValueError(f"AE M ({M_ae}) != NF M ({M_nf}); checkpoints don't match.")
 
     seq_str = args.sequence.strip().upper()
     if not seq_str:
@@ -73,7 +70,7 @@ def main(args):
 
     t0 = time.time()
     coords = sample_and_decode(
-        flow, decoder, seq_idx,
+        flow, seq_idx,
         n_samples=args.n_samples, batch_size=args.batch_size,
         device=device,
     )
@@ -108,8 +105,6 @@ if __name__ == "__main__":
     p.add_argument("--protein_name",  type=str, required=True,
                    help="Output sub-directory under --result_base.")
     p.add_argument("--result_base",   type=str, default="./result")
-    p.add_argument("--ae_checkpoint", type=str,
-                   default="./model/Latent_4/autoencoder/last.ckpt")
     p.add_argument("--nf_checkpoint", type=str,
                    default="./model/Latent_4/nf/last.ckpt")
     p.add_argument("--n_samples",     type=int, default=2000)

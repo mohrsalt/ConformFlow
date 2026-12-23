@@ -64,61 +64,6 @@ from conformflow import ConformFlowLatentNF, PAD_TOKEN
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Raw → latent encoding (only used with --encode)
-# ──────────────────────────────────────────────────────────────────────────────
-
-@torch.no_grad()
-def encode_raw_to_latent(raw_dir: str, latent_dir: str, ae_checkpoint: str,
-                          device: torch.device) -> None:
-    """Encode every ``*.npz`` in ``raw_dir`` through the trained AE and write
-    a corresponding ``*.npz`` (keys ``seq`` and ``latent``) under
-    ``latent_dir``. One forward pass per protein — small batches keep peak
-    memory low across heterogeneous lengths.
-    """
-    from conformflow import ConformFlowAutoencoder
-
-    print(f"[encode] Loading AE from {ae_checkpoint}")
-    ae = ConformFlowAutoencoder.load_from_checkpoint(
-        ae_checkpoint, map_location="cpu",
-    )
-    encoder = ae.model.encoder
-    M = int(ae.hparams.latent_dim)
-    del ae
-    encoder.eval().float().to(device)
-    for p in encoder.parameters():
-        p.requires_grad = False
-    print(f"[encode] AE M = {M}")
-
-    Path(latent_dir).mkdir(parents=True, exist_ok=True)
-    raw_files = sorted(glob.glob(os.path.join(raw_dir, "*.npz")))
-    if not raw_files:
-        raise FileNotFoundError(f"No *.npz files under {raw_dir}")
-    print(f"[encode] {len(raw_files)} proteins from {raw_dir} -> {latent_dir}")
-
-    for f in tqdm(raw_files, desc="encode"):
-        d = np.load(f)
-        struc = d["struc"].astype(np.float32)
-        seq   = d["seq"].astype(np.int64)
-        if struc.ndim != 3 or struc.shape[1:] != (3, 3):
-            print(f"  [skip] {Path(f).name}: bad struc shape {struc.shape}")
-            continue
-        L = struc.shape[0]
-        x = torch.from_numpy(struc[None]).float().to(device)  # (1, L, 3, 3)
-        # nm -> Å (in case the user shipped nm)
-        if L > 5:
-            ca = x[0, :, 1, :]
-            mean_bond = float(torch.norm(ca[1:5] - ca[:4], dim=-1).mean())
-            if mean_bond < 1.0:
-                x = x * 10.0
-        attn = torch.ones(1, L, dtype=torch.bool, device=device)
-        z, _ = encoder.encode(x, attention_mask=attn)
-        latent = z[0].float().cpu().numpy()
-        np.savez(Path(latent_dir) / Path(f).name, seq=seq, latent=latent)
-
-    print(f"[encode] done -> {latent_dir}")
-
-
-# ──────────────────────────────────────────────────────────────────────────────
 # Dataset
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -176,21 +121,8 @@ def main(args):
     # Derive default paths from --latent_dim if the user didn't override.
     if not args.output_dir:
         args.output_dir = f"./model/Latent_{args.latent_dim}/nf"
-    if not args.ae_checkpoint:
-        args.ae_checkpoint = (
-            f"./model/Latent_{args.latent_dim}/autoencoder/last.ckpt"
-        )
     print(f"[output] checkpoints -> {args.output_dir}")
 
-    # Optionally encode raw structures -> latents before training.
-    if args.encode:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        encode_raw_to_latent(
-            raw_dir=args.raw_data_dir,
-            latent_dir=args.latent_data_dir,
-            ae_checkpoint=args.ae_checkpoint,
-            device=device,
-        )
 
     model = ConformFlowLatentNF(
         latent_dim=args.latent_dim,
@@ -256,14 +188,6 @@ if __name__ == "__main__":
     p.add_argument("--raw_data_dir",    type=str, default="./data/raw_data",
                    help="Directory of *.npz files with 'seq' (L,) and "
                         "'struc' (L, 3, 3) keys. Used only with --encode.")
-    p.add_argument("--encode", action="store_true",
-                   help="Before training, encode every protein in "
-                        "--raw_data_dir through the trained AE at "
-                        "--ae_checkpoint and write latent .npz files into "
-                        "--latent_data_dir. Skip on subsequent runs.")
-    p.add_argument("--ae_checkpoint", type=str, default="",
-                   help="AE checkpoint used for --encode. Default: "
-                        "./model/Latent_{M}/autoencoder/last.ckpt.")
     p.add_argument("--output_dir",   type=str, default="",
                    help="Checkpoint dir. Default: ./model/Latent_{M}/nf.")
     p.add_argument("--latent_dim",   type=int, default=4,
