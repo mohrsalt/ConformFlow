@@ -30,6 +30,8 @@ class ProteinEnsembleDataset(Dataset):
         self.samples = []
         self.max_n_res = max_n_res
 
+        self.k_templates = 5
+        self.stage = 1
         # Iterate over protein directories.
         for protein_id in sorted(os.listdir(data_dir)):
 
