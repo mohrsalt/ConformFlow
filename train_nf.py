@@ -32,6 +32,7 @@ class ProteinEnsembleDataset(Dataset):
 
         self.k_templates = 5
         self.stage = 1
+        self.n_repeats = 4
         # Iterate over protein directories.
         for protein_id in sorted(os.listdir(data_dir)):
 
@@ -63,10 +64,12 @@ class ProteinEnsembleDataset(Dataset):
 
                 # Each MD frame is one training sample.
                 for frame_id in range(n_frames):
-
-                    self.samples.append(
-                        (protein_dir, replica_id, frame_id)
-                    )
+                
+                    for repeat_id in range(self.n_repeats):
+                
+                        self.samples.append(
+                            (protein_dir, replica_id, frame_id, repeat_id)
+                        )
 
         if not self.samples:
             raise ValueError(f"No training samples found in {data_dir}")
