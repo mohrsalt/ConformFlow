@@ -29,11 +29,12 @@ class ProteinEnsembleDataset(Dataset):
 
         self.samples = []
         self.max_n_res = max_n_res
-
         self.k_templates = 5
-        self.stage = 1
-        self.n_repeats = 4
-        # Iterate over protein directories.
+
+        # Shared across DataLoader workers.
+        self.epoch = torch.tensor(0).share_memory_()
+        self.stage = torch.tensor(1).share_memory_()
+
         for protein_id in sorted(os.listdir(data_dir)):
 
             protein_dir = os.path.join(data_dir, protein_id)
@@ -41,7 +42,6 @@ class ProteinEnsembleDataset(Dataset):
             if not os.path.isdir(protein_dir):
                 continue
 
-            # Check protein length.
             topology_path = os.path.join(protein_dir, "topology.npz")
 
             with np.load(topology_path) as topology:
@@ -50,26 +50,22 @@ class ProteinEnsembleDataset(Dataset):
             if n_res > self.max_n_res:
                 continue
 
-            # Iterate over the three MD replicas.
             for replica_id in range(1, 4):
 
                 traj_path = os.path.join(
                     protein_dir, f"replica_{replica_id}.npy"
                 )
 
-                # Read trajectory shape without loading all frames.
                 trajectory = np.load(traj_path, mmap_mode="r")
 
                 n_frames = trajectory.shape[0]
 
-                # Each MD frame is one training sample.
+                # Each MD frame appears exactly once.
                 for frame_id in range(n_frames):
-                
-                    for repeat_id in range(self.n_repeats):
-                
-                        self.samples.append(
-                            (protein_dir, replica_id, frame_id, repeat_id)
-                        )
+
+                    self.samples.append(
+                        (protein_dir, replica_id, frame_id)
+                    )
 
         if not self.samples:
             raise ValueError(f"No training samples found in {data_dir}")
@@ -80,22 +76,126 @@ class ProteinEnsembleDataset(Dataset):
         return len(self.samples)
 
     def __getitem__(self, idx: int) -> dict:
-        d = np.load(self.files[idx])
-        seq    = d["seq"].astype(np.int64)
-        latent = d["latent"].astype(np.float32)
-        if latent.ndim != 2:
-            raise ValueError(
-                f"{self.files[idx]}: expected latent shape (L, M); got {latent.shape}"
+    
+        protein_dir, replica_id, frame_id = self.samples[idx]
+    
+        epoch = self.epoch.item()
+        stage = self.stage.item()
+    
+        # 1. Load sequence and atom validity mask.
+        with np.load(os.path.join(protein_dir, "topology.npz")) as topology:
+    
+            seq = torch.tensor(topology["seq"], dtype=torch.long)
+    
+            atom_mask = torch.tensor(
+                topology["atom_mask"], dtype=torch.bool
             )
-        if seq.shape[0] != latent.shape[0]:
-            raise ValueError(
-                f"{self.files[idx]}: seq L={seq.shape[0]} "
-                f"!= latent L={latent.shape[0]}"
+    
+        # 2. Load target MD frame.
+        trajectory = np.load(
+            os.path.join(protein_dir, f"replica_{replica_id}.npy"),
+            mmap_mode="r",
+        )
+    
+        coords = torch.tensor(
+            trajectory[frame_id], dtype=torch.float32
+        )
+    
+        # 3. Load cached ESM-2 embeddings.
+        esm2 = torch.load(
+            os.path.join(protein_dir, "esm2.pt"),
+            map_location="cpu",
+            weights_only=True,
+        )
+    
+        # 4. Load cached MHT embeddings.
+        mht_data = torch.load(
+            os.path.join(protein_dir, "mht.pt"),
+            map_location="cpu",
+            weights_only=True,
+        )
+    
+        mht = mht_data["atom_embeddings"]
+    
+        # 5. Select template source.
+        if stage == 1:
+            use_md = True
+    
+        elif stage == 2:
+            use_md = (idx + epoch) % 2 == 0
+    
+        elif stage == 3:
+            use_md = False
+    
+        else:
+            raise ValueError("Training stage must be 1, 2 or 3")
+    
+        # 6. Retrieve predetermined MD templates.
+        if use_md:
+    
+            template_indices = np.load(
+                os.path.join(protein_dir, "template_indices.npy"),
+                mmap_mode="r",
             )
-        if seq.shape[0] > self.max_n_res:
-            return self.__getitem__(np.random.randint(0, len(self.files)))
-        return {"seq":    torch.from_numpy(seq),
-                "latent": torch.from_numpy(latent)}
+    
+            n_repeats = template_indices.shape[2]
+    
+            # Cycle through precomputed template sets.
+            if stage == 1:
+                repeat_id = epoch % n_repeats
+            else:
+                repeat_id = (epoch // 2) % n_repeats
+    
+            # Shape [K,2]
+            selected = template_indices[
+                replica_id - 1, frame_id, repeat_id
+            ]
+    
+            replica_embeddings = {}
+    
+            for r in np.unique(selected[:, 0]):
+    
+                if r == replica_id - 1:
+                    raise ValueError("Template from target replica")
+    
+                replica_embeddings[r] = torch.load(
+                    os.path.join(
+                        protein_dir,
+                        "protformer_md",
+                        f"replica_{r + 1}.pt",
+                    ),
+                    map_location="cpu",
+                    weights_only=True,
+                    mmap=True,
+                )
+    
+            templates = torch.stack([
+                replica_embeddings[r][f]
+                for r, f in selected
+            ])
+    
+        # 7. Otherwise use AF2 templates.
+        else:
+    
+            templates = torch.load(
+                os.path.join(
+                    protein_dir, "protformer_af2", "templates.pt"
+                ),
+                map_location="cpu",
+                weights_only=True,
+            )
+    
+        if len(templates) != self.k_templates:
+            raise ValueError("Incorrect number of templates")
+    
+        return {
+            "seq": seq,                 # [L]
+            "coords": coords,           # [L,37,3]
+            "atom_mask": atom_mask,     # [L,37]
+            "esm2": esm2,               # [L,1280]
+            "mht": mht,                 # [L,37,512]
+            "templates": templates,     # [K,L,640]
+        }
 
 
 def collate_padded(batch: list) -> dict:
