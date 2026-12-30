@@ -1,47 +1,3 @@
-"""
-Train the ConformFlow sequence-conditioned latent normalizing flow.
-
-The NF is trained by exact maximum likelihood on per-residue latents
-produced by the trained autoencoder.
-
-Two modes
----------
-(a) **Encode on the fly** (``--encode``): read raw structures from
-    ``--raw_data_dir`` (default ``./data/raw_data``), encode them through
-    the trained AE at ``--ae_checkpoint`` (default
-    ``./model/Latent_{M}/autoencoder/last.ckpt``), write latent ``.npz``
-    files to ``--latent_data_dir`` (default ``./data/latent_data``),
-    then train.
-
-(b) **Pre-encoded latents** (default): read latent ``.npz`` files
-    directly from ``--latent_data_dir``. The autoencoder is not loaded.
-
-Data formats
-------------
-Raw data (only used with ``--encode``):
-
-    struc : (L, 3, 3) float32   backbone N/CA/C in Å
-    seq   : (L,) int64           AA indices 0..19 (20 = pad)
-
-Latent data:
-
-    latent : (L, M) float32     per-residue continuous latent
-    seq    : (L,) int64
-
-Outputs
--------
-Checkpoints are written to ``--output_dir`` (default
-``./model/Latent_{M}/nf``).
-
-Usage
------
-    # First time: encode raw structures, then train
-    python train_nf.py --encode
-
-    # Subsequent runs reuse the latents
-    python train_nf.py
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -67,18 +23,56 @@ from conformflow import ConformFlowLatentNF, PAD_TOKEN
 # Dataset
 # ──────────────────────────────────────────────────────────────────────────────
 
-class LatentSeqDataset(Dataset):
-    """One ``.npz`` file per sample with keys ``seq`` and ``latent``."""
+class ProteinEnsembleDataset(Dataset):
 
-    def __init__(self, data_dir: str, max_n_res: int = 512) -> None:
-        self.files = sorted(glob.glob(os.path.join(data_dir, "*.npz")))
-        if not self.files:
-            raise FileNotFoundError(f"No *.npz files under {data_dir}")
+    def __init__(self, data_dir: str, max_n_res: int = 512):
+
+        self.samples = []
         self.max_n_res = max_n_res
-        print(f"[data] {len(self.files)} samples under {data_dir}")
 
-    def __len__(self) -> int:
-        return len(self.files)
+        # Iterate over protein directories.
+        for protein_id in sorted(os.listdir(data_dir)):
+
+            protein_dir = os.path.join(data_dir, protein_id)
+
+            if not os.path.isdir(protein_dir):
+                continue
+
+            # Check protein length.
+            topology_path = os.path.join(protein_dir, "topology.npz")
+
+            with np.load(topology_path) as topology:
+                n_res = len(topology["seq"])
+
+            if n_res > self.max_n_res:
+                continue
+
+            # Iterate over the three MD replicas.
+            for replica_id in range(1, 4):
+
+                traj_path = os.path.join(
+                    protein_dir, f"replica_{replica_id}.npy"
+                )
+
+                # Read trajectory shape without loading all frames.
+                trajectory = np.load(traj_path, mmap_mode="r")
+
+                n_frames = trajectory.shape[0]
+
+                # Each MD frame is one training sample.
+                for frame_id in range(n_frames):
+
+                    self.samples.append(
+                        (protein_dir, replica_id, frame_id)
+                    )
+
+        if not self.samples:
+            raise ValueError(f"No training samples found in {data_dir}")
+
+        print(f"[data] {len(self.samples)} training samples")
+
+    def __len__(self):
+        return len(self.samples)
 
     def __getitem__(self, idx: int) -> dict:
         d = np.load(self.files[idx])
