@@ -199,17 +199,46 @@ class ProteinEnsembleDataset(Dataset):
 
 
 def collate_padded(batch: list) -> dict:
-    """Pad variable-length proteins to the batch's max L."""
-    L_max = max(b["seq"].shape[0] for b in batch)
-    M     = batch[0]["latent"].shape[-1]
+    """Pad variable-length proteins to the longest protein in the batch."""
+
     B = len(batch)
-    latent = torch.zeros(B, L_max, M, dtype=torch.float32)
-    seqs   = torch.full((B, L_max), PAD_TOKEN, dtype=torch.long)
+    L_max = max(b["seq"].shape[0] for b in batch)
+    K = batch[0]["templates"].shape[0]
+
+    # Initialise padded tensors.
+    seq = torch.full((B, L_max), PAD_TOKEN, dtype=torch.long)
+
+    coords = torch.zeros(B, L_max, 37, 3)
+    atom_mask = torch.zeros(B, L_max, 37, dtype=torch.bool)
+    residue_mask = torch.zeros(B, L_max, dtype=torch.bool)
+
+    esm2 = torch.zeros(B, L_max, 1280)
+    mht = torch.zeros(B, L_max, 37, 512)
+    templates = torch.zeros(B, K, L_max, 640)
+
+    # Fill valid positions for each protein.
     for i, b in enumerate(batch):
+
         L = b["seq"].shape[0]
-        latent[i, :L] = b["latent"]
-        seqs[i,   :L] = b["seq"]
-    return {"latent": latent, "seq": seqs}
+
+        seq[i, :L] = b["seq"]
+        coords[i, :L] = b["coords"]
+        atom_mask[i, :L] = b["atom_mask"]
+        residue_mask[i, :L] = True
+
+        esm2[i, :L] = b["esm2"]
+        mht[i, :L] = b["mht"]
+        templates[i, :, :L] = b["templates"]
+
+    return {
+        "seq": seq,
+        "coords": coords,
+        "atom_mask": atom_mask,
+        "residue_mask": residue_mask,
+        "esm2": esm2,
+        "mht": mht,
+        "templates": templates,
+    }
 
 
 # ──────────────────────────────────────────────────────────────────────────────
