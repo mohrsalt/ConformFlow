@@ -246,14 +246,11 @@ def collate_padded(batch: list) -> dict:
 # ──────────────────────────────────────────────────────────────────────────────
 
 def main(args):
-    # Derive default paths from --latent_dim if the user didn't override.
-    if not args.output_dir:
-        args.output_dir = f"./model/Latent_{args.latent_dim}/nf"
-    print(f"[output] checkpoints -> {args.output_dir}")
 
+    # pl.seed_everything(args.seed, workers=True)
 
+    # 1. Initialise model
     model = ConformFlowLatentNF(
-        latent_dim=args.latent_dim,
         d_model=args.d_model,
         n_heads=args.n_heads,
         n_big_blocks=args.n_big_blocks,
@@ -261,81 +258,156 @@ def main(args):
         lr=args.lr,
         weight_decay=args.weight_decay,
         warmup_steps=args.warmup_steps,
-        n_res=args.max_n_res,
     )
 
     n_params = sum(p.numel() for p in model.parameters())
-    n_train  = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"[model] params: total {n_params:,}, trainable {n_train:,}, "
-          f"latent_dim M = {args.latent_dim}")
+    n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
-    train_ds = LatentSeqDataset(args.latent_data_dir, max_n_res=args.max_n_res)
-    train_loader = DataLoader(
+    print(f"[model] Total parameters: {n_params:,}")
+    print(f"[model] Trainable parameters: {n_train:,}")
+
+    # 2. Initialise training dataset
+    train_ds = ProteinEnsembleDataset(
+        args.train_data_dir,
+        max_n_res=args.max_n_res,
+    )
+
+    # 3. Three-stage template training schedule
+    total_epochs = (
+        args.stage1_epochs
+        + args.stage2_epochs
+        + args.stage3_epochs
+    )
+
+    class StagedDataLoader(DataLoader):
+
+        def __iter__(self):
+
+            # Update before workers start loading this epoch's batches
+            epoch = trainer.current_epoch
+
+            if epoch < args.stage1_epochs:
+                stage = 1  # 100% MD templates
+
+            elif epoch < args.stage1_epochs + args.stage2_epochs:
+                stage = 2  # 50% MD, 50% AF2 templates
+
+            else:
+                stage = 3  # 100% AF2 templates
+
+            self.dataset.epoch.fill_(epoch)
+            self.dataset.stage.fill_(stage)
+
+            print(f"[train] Epoch {epoch + 1}/{total_epochs}, Stage {stage}")
+
+            return super().__iter__()
+
+    train_loader = StagedDataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
         pin_memory=True,
         collate_fn=collate_padded,
-        drop_last=True,
+        drop_last=False,
         persistent_workers=args.num_workers > 0,
     )
 
-    callbacks = [
-        ModelCheckpoint(
-            dirpath=args.output_dir,
-            monitor="train/total", mode="min", save_top_k=3,
-            filename=f"nf-m{args.latent_dim}-{{epoch}}-{{train_total:.4f}}",
-            save_last=True,
-        ),
-    ]
-    logger = CSVLogger("logs", name=f"nf_M{args.latent_dim}")
-
-    use_gpu = torch.cuda.is_available()
-    trainer = pl.Trainer(
-        max_epochs=args.epochs,
-        accelerator="gpu" if use_gpu else "cpu",
-        devices=args.devices if use_gpu else 1,
-        strategy=(DDPStrategy(find_unused_parameters=True)
-                  if (use_gpu and args.devices > 1) else "auto"),
-        gradient_clip_val=1.0,
-        log_every_n_steps=10,
-        callbacks=callbacks,
-        logger=logger,
-        precision="bf16-mixed" if use_gpu else 32,
+    # 4. Validation dataset
+    # Always use AF2 templates to match inference conditions
+    val_ds = ProteinEnsembleDataset(
+        args.val_data_dir,
+        max_n_res=args.max_n_res,
     )
 
-    trainer.fit(model, train_loader, ckpt_path=args.resume_ckpt or None)
+    val_ds.stage.fill_(3)
+
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=True,
+        collate_fn=collate_padded,
+        drop_last=False,
+        persistent_workers=args.num_workers > 0,
+    )
+
+    # 5. Save the three best validation checkpoints and latest checkpoint
+    checkpoint = ModelCheckpoint(
+        dirpath=args.output_dir,
+        monitor="val/nll",
+        mode="min",
+        save_top_k=3,
+        save_last=True,
+        filename="nf-epoch{epoch:03d}-nll{val/nll:.4f}",
+        auto_insert_metric_name=False,
+    )
+
+    # 6. Logging
+    logger = CSVLogger(
+        save_dir="logs",
+        name="ConformFlowCartesian",
+    )
+
+    # 7. Lightning trainer
+    use_gpu = torch.cuda.is_available()
+
+    trainer = pl.Trainer(
+        max_epochs=total_epochs,
+        accelerator="gpu" if use_gpu else "cpu",
+        devices=1,
+        precision="bf16-mixed" if use_gpu else "32-true",
+        gradient_clip_val=1.0,
+        accumulate_grad_batches=args.accumulate_grad_batches,
+        log_every_n_steps=10,
+        check_val_every_n_epoch=1,
+        callbacks=[checkpoint],
+        logger=logger,
+    )
+
+    # 8. Train or resume training
+    trainer.fit(
+        model,
+        train_dataloaders=train_loader,
+        val_dataloaders=val_loader,
+        ckpt_path=args.resume_ckpt or None,
+    )
 
 
 if __name__ == "__main__":
+
     p = argparse.ArgumentParser()
-    p.add_argument("--latent_data_dir", type=str, default="./data/latent_data",
-                   help="Directory of *.npz files with 'seq' (L,) and "
-                        "'latent' (L, M) keys. Default: ./data/latent_data.")
-    p.add_argument("--raw_data_dir",    type=str, default="./data/raw_data",
-                   help="Directory of *.npz files with 'seq' (L,) and "
-                        "'struc' (L, 3, 3) keys. Used only with --encode.")
-    p.add_argument("--output_dir",   type=str, default="",
-                   help="Checkpoint dir. Default: ./model/Latent_{M}/nf.")
-    p.add_argument("--latent_dim",   type=int, default=4,
-                   help="M — continuous latent channel dimension per residue. "
-                        "Must match the M of the AE used for encoding. "
-                        "Default: 4.")
-    p.add_argument("--batch_size",   type=int, default=64)
-    p.add_argument("--max_n_res",    type=int, default=512)
-    p.add_argument("--num_workers",  type=int, default=4)
-    p.add_argument("--devices",      type=int, default=1)
-    p.add_argument("--epochs",       type=int, default=1000)
-    # Flow architecture (same defaults as ConformFlow)
-    p.add_argument("--d_model",      type=int, default=256)
-    p.add_argument("--n_heads",      type=int, default=8)
-    p.add_argument("--n_big_blocks", type=int, default=12)
-    p.add_argument("--n_layers",     type=int, default=4)
+
+    # Data directories
+    p.add_argument("--train_data_dir", type=str, default="./data/train")
+    p.add_argument("--val_data_dir", type=str, default="./data/val")
+    p.add_argument("--output_dir", type=str, default="./model/cartesian_nf")
+
+    # DataLoader
+    p.add_argument("--batch_size", type=int, default=4)
+    p.add_argument("--max_n_res", type=int, default=512)
+    p.add_argument("--num_workers", type=int, default=4)
+    p.add_argument("--seed", type=int, default=42)
+
+    # Three-stage training schedule (adjustable starting values)
+    p.add_argument("--stage1_epochs", type=int, default=10)
+    p.add_argument("--stage2_epochs", type=int, default=10)
+    p.add_argument("--stage3_epochs", type=int, default=10)
+
+    # Flow architecture
+    p.add_argument("--d_model", type=int, default=256)
+    p.add_argument("--n_heads", type=int, default=8)
+    p.add_argument("--n_big_blocks", type=int, default=8)
+    p.add_argument("--n_layers", type=int, default=3)
+
     # Optimiser
-    p.add_argument("--lr",           type=float, default=1e-4)
+    p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--weight_decay", type=float, default=1e-5)
-    p.add_argument("--warmup_steps", type=int,   default=500)
-    p.add_argument("--resume_ckpt",  type=str,   default="",
-                   help="Path to a .ckpt to resume from (default: start fresh).")
+    p.add_argument("--warmup_steps", type=int, default=500)
+    p.add_argument("--accumulate_grad_batches", type=int, default=4)
+
+    # Checkpoint
+    p.add_argument("--resume_ckpt", type=str, default="")
+
     main(p.parse_args())
