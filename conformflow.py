@@ -258,9 +258,9 @@ class CouplingTransformer(nn.Module):
 
         # ESM-2 projection: 1280 → 512 → 256
         self.seq_embed = nn.Sequential(
-            nn.Linear(1280, 512),
+            nn.Linear(1280, 512,bias=False),
             nn.GELU(),
-            nn.Linear(512, d_model),
+            nn.Linear(512, d_model,bias=False),
         )
 
         # Atom37 coordinates → residue embedding: 111 → 256 → 256
