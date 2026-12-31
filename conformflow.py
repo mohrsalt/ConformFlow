@@ -473,31 +473,65 @@ class CouplingLayer(nn.Module):
         return x, log_det
 
 class BigBlock(nn.Module):
-    """One big block = two affine coupling layers alternating along the
-    residue axis (alt-odd then alt-even), so each residue latent is
-    updated exactly once and has conditioned on every other residue.
+    """Two alternating affine coupling layers.
+    Each valid residue is updated exactly once per BigBlock.
     """
 
-    def __init__(self, n_res: int, coord_dim: int, d_model: int,
-                 n_heads: int, n_layers: int,
-                 seq_embed: nn.Embedding) -> None:
+    def __init__(self, d_model: int = 256, n_heads: int = 8,
+                 n_layers: int = 3):
         super().__init__()
-        self.layers = nn.ModuleList(
-            [CouplingLayer(mt, coord_dim, d_model, n_heads, n_layers, seq_embed)
-             for mt in ["alt_odd", "alt_even"]]
-        )
 
-    def forward(self, x: Tensor, seq: Tensor, pad_mask: Tensor) -> tuple[Tensor, Tensor]:
-        log_det = x.new_zeros(x.shape[0])
+        self.layers = nn.ModuleList([
+            CouplingLayer(
+                mask_type=mt,
+                d_model=d_model,
+                n_heads=n_heads,
+                n_layers=n_layers,
+            )
+            for mt in ["alt_odd", "alt_even"]
+        ])
+
+    def forward(
+        self,
+        x: Tensor,              # [B, L, 37, 3]
+        esm: Tensor,            # [B, L, 1280]
+        templates: Tensor,      # [B, K, L, 640]
+        mht: Tensor,            # [B, L, 37, 512]
+        pad_mask: Tensor,       # [B, L]
+        dof_mask: Tensor,       # [B, L, 37, 3]
+    ) -> tuple[Tensor, Tensor]:
+
+        # Training: structure → noise
+        log_det = x.new_zeros(x.shape[0], dtype=torch.float32)
+
         for layer in self.layers:
-            x, ld = layer(x, seq, pad_mask)
+            x, ld = layer(
+                x, esm, templates, mht, pad_mask, dof_mask
+            )
             log_det = log_det + ld
+
         return x, log_det
 
-    def inverse(self, y: Tensor, seq: Tensor, pad_mask: Tensor) -> Tensor:
+    def inverse(
+        self,
+        y: Tensor,              # [B, L, 37, 3]
+        esm: Tensor,            # [B, L, 1280]
+        templates: Tensor,      # [B, K, L, 640]
+        mht: Tensor,            # [B, L, 37, 512]
+        pad_mask: Tensor,       # [B, L]
+        dof_mask: Tensor,       # [B, L, 37, 3]
+    ) -> tuple[Tensor, Tensor]:
+
+        # Inference: noise → structure
+        log_det = y.new_zeros(y.shape[0], dtype=torch.float32)
+
         for layer in reversed(self.layers):
-            y = layer.inverse(y, seq, pad_mask)
-        return y
+            y, ld = layer.inverse(
+                y, esm, templates, mht, pad_mask, dof_mask
+            )
+            log_det = log_det + ld
+
+        return y, log_det
 
 
 class ProteinRealNVP(nn.Module):
