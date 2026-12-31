@@ -362,42 +362,115 @@ class CouplingTransformer(nn.Module):
 
 
 class CouplingLayer(nn.Module):
-    """One affine coupling layer. ``mask_type`` selects which residues are
-    active (transformed) vs. frozen (passed through).
-    """
+    """Masked affine coupling for atom37 Cartesian coordinates."""
 
-    def __init__(self, mask_type: str, coord_dim: int, d_model: int,
-                 n_heads: int, n_layers: int,
-                 seq_embed: nn.Embedding) -> None:
+    def __init__(self, mask_type: str, d_model: int = 256,
+                 n_heads: int = 8, n_layers: int = 3):
         super().__init__()
+
         self.mask_type = mask_type
-        self.register_buffer("_dev", torch.zeros(0))
-        self.net = CouplingTransformer(d_model, n_heads, n_layers, coord_dim, seq_embed)
 
-    def _mask(self, n: int) -> Tensor:
-        idx = torch.arange(n, device=self._dev.device)
-        if self.mask_type == "alt_odd":  return (idx % 2) == 1
-        if self.mask_type == "alt_even": return (idx % 2) == 0
-        if self.mask_type == "half_lo":  return idx < (n + 1) // 2
-        return idx >= (n + 1) // 2      # half_hi
+        self.net = CouplingTransformer(
+            d_model=d_model,
+            n_heads=n_heads,
+            n_layers=n_layers,
+        )
 
-    def _params(self, x: Tensor, seq: Tensor, pad_mask: Tensor) -> tuple[Tensor, Tensor]:
-        act = self._mask(x.shape[1]).unsqueeze(0).expand(x.shape[0], -1)
-        return self.net(seq, x, act, pad_mask)
+    def _mask(self, n: int, device: torch.device) -> Tensor:
+        # Zero-based residue indexing
+        idx = torch.arange(n, device=device)
 
-    def forward(self, x: Tensor, seq: Tensor, pad_mask: Tensor) -> tuple[Tensor, Tensor]:
-        log_s, t = self._params(x, seq, pad_mask)
-        act = self._mask(x.shape[1]).unsqueeze(0).unsqueeze(-1)
-        y = torch.where(act.expand_as(x), x * log_s.exp() + t, x)
-        valid_active = act.float() * (~pad_mask).float().unsqueeze(-1)
-        log_det = (log_s * valid_active).sum(dim=(-1, -2))
+        if self.mask_type == "alt_odd":
+            return (idx % 2) == 1
+
+        if self.mask_type == "alt_even":
+            return (idx % 2) == 0
+
+        raise ValueError(f"Unknown mask type: {self.mask_type}")
+
+    def _params(
+        self,
+        x: Tensor,
+        esm: Tensor,
+        templates: Tensor,
+        mht: Tensor,
+        pad_mask: Tensor,
+        dof_mask: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+
+        B, L = x.shape[:2]
+
+        active_mask = self._mask(L, x.device)
+        active_mask = active_mask.unsqueeze(0).expand(B, -1)
+
+        # Exclude padded residues
+        active_mask = active_mask & ~pad_mask
+
+        # Conditioner already zeros parameters for inactive
+        # residues, invalid atoms and six rigid-body DOFs
+        log_scale, shift = self.net(
+            esm=esm,
+            coords=x,
+            templates=templates,
+            mht=mht,
+            active_mask=active_mask,
+            pad_mask=pad_mask,
+            dof_mask=dof_mask,
+        )
+
+        return log_scale, shift
+
+    def forward(
+        self,
+        x: Tensor,              # [B, L, 37, 3]
+        esm: Tensor,            # [B, L, 1280]
+        templates: Tensor,      # [B, K, L, 640]
+        mht: Tensor,            # [B, L, 37, 512]
+        pad_mask: Tensor,       # [B, L]
+        dof_mask: Tensor,       # [B, L, 37, 3]
+    ) -> tuple[Tensor, Tensor]:
+
+        # Training: structure → noise
+        log_scale, shift = self._params(
+            x, esm, templates, mht, pad_mask, dof_mask
+        )
+
+        # Affine transformation
+        y = x * log_scale.exp() + shift
+
+        # Keep invalid coordinates at zero
+        y = y.masked_fill(~dof_mask, 0.0)
+
+        # Forward log-Jacobian per protein
+        log_det = log_scale.float().sum(dim=(1, 2, 3))
+
         return y, log_det
 
-    def inverse(self, y: Tensor, seq: Tensor, pad_mask: Tensor) -> Tensor:
-        log_s, t = self._params(y, seq, pad_mask)
-        act = self._mask(y.shape[1]).unsqueeze(0).unsqueeze(-1)
-        return torch.where(act.expand_as(y), (y - t) * (-log_s).exp(), y)
+    def inverse(
+        self,
+        y: Tensor,              # [B, L, 37, 3]
+        esm: Tensor,            # [B, L, 1280]
+        templates: Tensor,      # [B, K, L, 640]
+        mht: Tensor,            # [B, L, 37, 512]
+        pad_mask: Tensor,       # [B, L]
+        dof_mask: Tensor,       # [B, L, 37, 3]
+    ) -> tuple[Tensor, Tensor]:
 
+        # Inference: noise → structure
+        log_scale, shift = self._params(
+            y, esm, templates, mht, pad_mask, dof_mask
+        )
+
+        # Inverse affine transformation
+        x = (y - shift) * (-log_scale).exp()
+
+        # Keep invalid coordinates at zero
+        x = x.masked_fill(~dof_mask, 0.0)
+
+        # Inverse log-Jacobian per protein
+        log_det = -log_scale.float().sum(dim=(1, 2, 3))
+
+        return x, log_det
 
 class BigBlock(nn.Module):
     """One big block = two affine coupling layers alternating along the
