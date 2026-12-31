@@ -356,7 +356,12 @@ def main(args):
     trainer = pl.Trainer(
         max_epochs=total_epochs,
         accelerator="gpu" if use_gpu else "cpu",
-        devices=1,
+        devices=args.devices if use_gpu else 1,
+        strategy=(
+            DDPStrategy(find_unused_parameters=True)
+            if use_gpu and args.devices > 1
+            else "auto"
+        ),
         precision="bf16-mixed" if use_gpu else "32-true",
         gradient_clip_val=1.0,
         accumulate_grad_batches=args.accumulate_grad_batches,
@@ -406,7 +411,7 @@ if __name__ == "__main__":
     p.add_argument("--weight_decay", type=float, default=1e-5)
     p.add_argument("--warmup_steps", type=int, default=500)
     p.add_argument("--accumulate_grad_batches", type=int, default=4)
-
+    p.add_argument("--devices", type=int, default=1)
     # Checkpoint
     p.add_argument("--resume_ckpt", type=str, default="")
 
