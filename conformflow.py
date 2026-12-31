@@ -535,53 +535,137 @@ class BigBlock(nn.Module):
 
 
 class ProteinRealNVP(nn.Module):
-    """Sequence-conditioned affine RealNVP over per-residue latents.
+    """Conditional RealNVP over preprocessed local Cartesian coordinates.
 
-    Data direction (``forward``): ``y -> z`` with Gaussian base
-    distribution; used for exact log-likelihood evaluation.
-    Generation direction (``inverse`` / ``sample``): ``z -> y``.
+    8 BigBlocks = 16 alternating affine coupling layers.
+
+    Coordinate preprocessing and its Jacobian are handled separately.
     """
 
-    def __init__(self, n_res: int, coord_dim: int, d_model: int = 128,
-                 n_heads: int = 4, n_big_blocks: int = 4, n_layers: int = 2) -> None:
+    def __init__(self, d_model: int = 256, n_heads: int = 8,
+                 n_big_blocks: int = 8, n_layers: int = 3):
         super().__init__()
-        self.coord_dim = coord_dim
-        # Shared amino-acid embedding across all coupling layers
-        # (sequence identity does not change between layers).
-        self.seq_embed = nn.Embedding(N_AA_TOKENS, d_model, padding_idx=PAD_TOKEN)
-        self.blocks = nn.ModuleList(
-            [BigBlock(n_res, coord_dim, d_model, n_heads, n_layers, self.seq_embed)
-             for _ in range(n_big_blocks)]
-        )
 
-    def forward(self, x: Tensor, seq: Tensor, pad_mask: Tensor) -> tuple[Tensor, Tensor]:
-        log_det = x.new_zeros(x.shape[0])
+        self.blocks = nn.ModuleList([
+            BigBlock(
+                d_model=d_model,
+                n_heads=n_heads,
+                n_layers=n_layers,
+            )
+            for _ in range(n_big_blocks)
+        ])
+
+    def forward(
+        self,
+        x: Tensor,              # [B, L, 37, 3]
+        esm: Tensor,            # [B, L, 1280]
+        templates: Tensor,      # [B, K, L, 640]
+        mht: Tensor,            # [B, L, 37, 512]
+        pad_mask: Tensor,       # [B, L]
+        dof_mask: Tensor,       # [B, L, 37, 3]
+    ) -> tuple[Tensor, Tensor]:
+
+        # Training: structure → Gaussian noise
+        log_det = x.new_zeros(x.shape[0], dtype=torch.float32)
+
         for block in self.blocks:
-            x, ld = block(x, seq, pad_mask)
+            x, ld = block(
+                x, esm, templates, mht, pad_mask, dof_mask
+            )
             log_det = log_det + ld
+
         return x, log_det
 
-    def log_prob(self, x: Tensor, seq: Tensor, pad_mask: Tensor) -> Tensor:
-        z, log_det = self.forward(x, seq, pad_mask)
-        valid  = (~pad_mask).float()
-        n_dims = valid.sum(-1) * self.coord_dim
-        log_pz = (
-            -0.5 * (z ** 2 * valid.unsqueeze(-1)).sum(dim=(-1, -2))
-            - 0.5 * n_dims * math.log(2 * math.pi)
-        )
-        return log_pz + log_det
+    @staticmethod
+    def base_log_prob(z: Tensor, dof_mask: Tensor) -> Tensor:
+        """Standard Gaussian log probability over 3N-6 valid DOFs."""
 
-    def inverse(self, z: Tensor, seq: Tensor, pad_mask: Tensor) -> Tensor:
+        # Number of valid coordinate dimensions per protein
+        n_dims = dof_mask.sum(dim=(1, 2, 3)).float()
+
+        # Exclude padded atoms, padded residues and six fixed DOFs
+        z = z.float().masked_fill(~dof_mask, 0.0)
+
+        log_pz = (
+            -0.5 * z.square().sum(dim=(1, 2, 3))
+            -0.5 * n_dims * math.log(2 * math.pi)
+        )
+
+        return log_pz  # [B]
+
+    def log_prob(
+        self,
+        x: Tensor,
+        esm: Tensor,
+        templates: Tensor,
+        mht: Tensor,
+        pad_mask: Tensor,
+        dof_mask: Tensor,
+    ) -> Tensor:
+
+        z, log_det = self.forward(
+            x, esm, templates, mht, pad_mask, dof_mask
+        )
+
+        log_pz = self.base_log_prob(z, dof_mask)
+
+        # Density in preprocessed coordinate space
+        return log_pz + log_det  # [B]
+
+    def inverse(
+        self,
+        z: Tensor,
+        esm: Tensor,
+        templates: Tensor,
+        mht: Tensor,
+        pad_mask: Tensor,
+        dof_mask: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+
+        # Inference: Gaussian noise → structure
+        log_det = z.new_zeros(z.shape[0], dtype=torch.float32)
+
         for block in reversed(self.blocks):
-            z = block.inverse(z, seq, pad_mask)
-        return z
+            z, ld = block.inverse(
+                z, esm, templates, mht, pad_mask, dof_mask
+            )
+            log_det = log_det + ld
+
+        return z, log_det
 
     @torch.no_grad()
-    def sample(self, seq: Tensor, pad_mask: Tensor) -> Tensor:
-        B, N = seq.shape
-        z = torch.randn(B, N, self.coord_dim, device=seq.device)
-        z = z * (~pad_mask).float().unsqueeze(-1)
-        return self.inverse(z, seq, pad_mask)
+    def sample(
+        self,
+        esm: Tensor,
+        templates: Tensor,
+        mht: Tensor,
+        pad_mask: Tensor,
+        dof_mask: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+
+        # Sample standard Gaussian noise
+        z = torch.randn(
+            dof_mask.shape,
+            device=esm.device,
+            dtype=torch.float32,
+        )
+
+        # Retain only 3N-6 valid DOFs
+        z = z.masked_fill(~dof_mask, 0.0)
+
+        # Base log probability
+        log_pz = self.base_log_prob(z, dof_mask)
+
+        # Generate conformations
+        x, inverse_log_det = self.inverse(
+            z, esm, templates, mht, pad_mask, dof_mask
+        )
+
+        # Compute log q(x) in the same inverse pass
+        log_q = log_pz - inverse_log_det
+
+        # Coordinate preprocessing Jacobian still needs to be applied
+        return x, log_q
 
 
 
