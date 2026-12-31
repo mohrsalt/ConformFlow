@@ -1,25 +1,19 @@
 """
-I.i.d. ensemble sampling from the latent NF, conditioned on a sequence.
+Generate independent protein conformations and their corrected log q(x).
 
-Given an AA letter string, draw ``--n_samples`` conformations from
-``p_θ(y | s)``, decode them to backbone coordinates, and save:
-
-    ./{result_base}/{protein_name}/sample/sample.npy        (N, L, 3, 3) Å
-    ./{result_base}/{protein_name}/sample/sample.xtc        all samples
-    ./{result_base}/{protein_name}/sample/first_frame.pdb   first sample
-    ./{result_base}/{protein_name}/sample/sequence.txt      input sequence
-
-Usage::
-
-    python infer_sample.py --sequence MKTVRQERLKS... --protein_name myprot \\
-        --ae_checkpoint /path/to/ae.ckpt --nf_checkpoint /path/to/nf.ckpt
+Outputs:
+    sample.npy       [N, L, 37, 3] local Cartesian coordinates in Å
+    log_q.npy        [N] corrected log probability densities
+    atom_mask.npy    [L, 37] valid heavy-atom mask
+    sample.xtc       generated conformational ensemble
+    first_frame.pdb  first generated conformation
+    sequence.txt     protein sequence
 """
 
 from __future__ import annotations
 
 import argparse
 import time
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -27,86 +21,164 @@ from tqdm import tqdm
 
 from inference_utils import (
     load_flow,
-    tokenize_sequence,
+    load_protein_features,
+    make_inference_batch,
+    detokenize_sequence,
     save_xtc_and_pdb,
     make_task_dir,
 )
 
 
-@torch.no_grad()
-def sample_and_decode(flow, seq_idx: np.ndarray,
-                       n_samples: int, batch_size: int,
-                       device: torch.device) -> np.ndarray:
-    """Returns (N, L, 3, 3) backbone coords in Å."""
-    L = seq_idx.shape[0]
-    seq_t = torch.from_numpy(seq_idx).long().to(device)
-    out_frames = []
-    n_done = 0
-    pbar = tqdm(total=n_samples, desc="sample+decode")
-    while n_done < n_samples:
-        b = min(batch_size, n_samples - n_done)
-        seq_b = seq_t.unsqueeze(0).expand(b, -1).contiguous()
-        pad_b = torch.zeros(b, L, dtype=torch.bool, device=device)
-        z = flow.sample(seq_b, pad_b)
-        out_frames.append(z.float().cpu().numpy())
-        n_done += b
-        pbar.update(b)
-    pbar.close()
-    return np.concatenate(out_frames, axis=0)
+# ──────────────────────────────────────────────────────────────────────────────
+# Batched conformational sampling
+# ──────────────────────────────────────────────────────────────────────────────
 
+@torch.no_grad()
+def sample_conformations(
+    model,
+    features: dict,
+    n_samples: int,
+    batch_size: int,
+) -> tuple[np.ndarray, np.ndarray]:
+
+    all_coords = []
+    all_log_q = []
+
+    n_done = 0
+
+    with tqdm(total=n_samples, desc="Sampling") as pbar:
+
+        while n_done < n_samples:
+
+            # Handle the final incomplete batch
+            b = min(batch_size, n_samples - n_done)
+
+            # Same cached embeddings for every conformation
+            batch = make_inference_batch(features, b)
+
+            # Gaussian noise → local Cartesian coordinates
+            # Includes inverse flow, coordinate postprocessing
+            # and all Jacobian corrections
+            coords, log_q = model.sample(batch)
+
+            # Check numerical stability
+            if not torch.isfinite(coords).all():
+                raise ValueError("Non-finite generated coordinates")
+
+            if not torch.isfinite(log_q).all():
+                raise ValueError("Non-finite log densities")
+
+            # Move generated samples to CPU
+            all_coords.append(coords.float().cpu().numpy())
+            all_log_q.append(log_q.float().cpu().numpy())
+
+            n_done += b
+            pbar.update(b)
+
+    coords = np.concatenate(all_coords, axis=0)
+    log_q = np.concatenate(all_log_q, axis=0)
+
+    return coords, log_q
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Main
+# ──────────────────────────────────────────────────────────────────────────────
 
 def main(args):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-  
-    flow, M_nf       = load_flow(args.nf_checkpoint, device)
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
 
-    seq_str = args.sequence.strip().upper()
-    if not seq_str:
-        raise ValueError("Pass --sequence with an AA letter string (e.g. MKTVRQ...).")
-    seq_idx = tokenize_sequence(seq_str)
-    L = len(seq_idx)
-    print(f"[seq]   L = {L}  '{seq_str}'")
+    # 1. Reproducible Gaussian sampling
+    # torch.manual_seed(args.seed)
 
+    # 2. Load trained model
+    model = load_flow(args.nf_checkpoint, device)
+
+    # 3. Load cached features once per test protein
+    features = load_protein_features(
+        args.protein_dir,
+        device,
+    )
+
+    seq_idx = features["seq"].cpu().numpy()
+    seq_str = detokenize_sequence(seq_idx)
+    atom_mask = features["atom_mask"].cpu().numpy()
+
+    L = len(seq_str)
+    N_atoms = int(atom_mask.sum())
+    K = features["templates"].shape[0]
+
+    print(f"[protein] {args.protein_name}")
+    print(f"[residues] {L}")
+    print(f"[heavy atoms] {N_atoms}")
+    print(f"[valid DOFs] {3 * N_atoms - 6}")
+    print(f"[templates] {K}")
+    print(f"[samples] {args.n_samples}")
+
+    # 4. Generate conformations and corrected log q(x)
     t0 = time.time()
-    coords = sample_and_decode(
-        flow, seq_idx,
-        n_samples=args.n_samples, batch_size=args.batch_size,
-        device=device,
+
+    coords, log_q = sample_conformations(
+        model=model,
+        features=features,
+        n_samples=args.n_samples,
+        batch_size=args.batch_size,
     )
+
     elapsed = time.time() - t0
-    print(f"[time]  {elapsed:.2f} s total  "
-          f"({elapsed / max(args.n_samples, 1) * 1e3:.2f} ms/sample)")
 
-    protein_name = args.protein_name
-    if not protein_name:
-        raise ValueError("Pass --protein_name (used to name the output sub-dir).")
-    out_dir = make_task_dir(args.result_base, "sample", protein_name)
+    print(f"[time] {elapsed:.2f} seconds")
+    print(f"[time per sample] {elapsed / args.n_samples:.4f} seconds")
 
-    np.save(out_dir / "sample.npy", coords.astype(np.float32))
-    with open(out_dir / "sequence.txt", "w") as f:
-        f.write(seq_str + "\n")
-    save_xtc_and_pdb(
-        coords, seq_str,
-        xtc_path=out_dir / "sample.xtc",
-        pdb_path=out_dir / "first_frame.pdb",
+    # 5. Create output directory
+    output_dir = make_task_dir(
+        args.result_base,
+        "sample",
+        args.protein_name,
     )
-    print(f"[saved] sample.npy   : {out_dir/'sample.npy'}  shape {coords.shape}")
-    print(f"[saved] sample.xtc   : {out_dir/'sample.xtc'}")
-    print(f"[saved] first_frame  : {out_dir/'first_frame.pdb'}")
-    print(f"[saved] sequence.txt : {out_dir/'sequence.txt'}")
-    print("[done]")
 
+    # 6. Save coordinates and corresponding log densities
+    # Use these unrounded coordinates for physical reweighting.
+    np.save(output_dir / "sample.npy", coords)
+    np.save(output_dir / "log_q.npy", log_q)
+    np.save(output_dir / "atom_mask.npy", atom_mask)
+
+    # 7. Save protein sequence
+    (output_dir / "sequence.txt").write_text(seq_str + "\n")
+
+    # 8. Save XTC and first-frame PDB for visualisation
+    save_xtc_and_pdb(
+        coords=coords,
+        seq_str=seq_str,
+        atom_mask=atom_mask,
+        xtc_path=output_dir / "sample.xtc",
+        pdb_path=output_dir / "first_frame.pdb",
+    )
+
+    print(f"[coordinates] {coords.shape}")
+    print(f"[log q] {log_q.shape}")
+    print(f"[mean log q] {log_q.mean():.4f}")
+    print(f"[output] {output_dir}")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Arguments
+# ──────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
+
     p = argparse.ArgumentParser()
-    p.add_argument("--sequence",      type=str, required=True,
-                   help="AA letter string (e.g. MKTVRQERLKS...).")
-    p.add_argument("--protein_name",  type=str, required=True,
-                   help="Output sub-directory under --result_base.")
-    p.add_argument("--result_base",   type=str, default="./result")
-    p.add_argument("--nf_checkpoint", type=str,
-                   default="./model/Latent_4/nf/last.ckpt")
-    p.add_argument("--n_samples",     type=int, default=2000)
-    p.add_argument("--batch_size",    type=int, default=64)
+
+    p.add_argument("--protein_dir", type=str, required=True)
+    p.add_argument("--protein_name", type=str, required=True)
+    p.add_argument("--nf_checkpoint", type=str, required=True)
+
+    p.add_argument("--result_base", type=str, default="./results")
+    p.add_argument("--n_samples", type=int, default=2000)
+    p.add_argument("--batch_size", type=int, default=4)
+    p.add_argument("--seed", type=int, default=42)
+
     main(p.parse_args())
