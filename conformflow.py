@@ -256,12 +256,12 @@ class CouplingTransformer(nn.Module):
                  bias: bool = False, qk_layernorm: bool = True):
         super().__init__()
 
-        # ESM-2 projection: 1280 → 512 → 256
-        self.seq_embed = nn.Sequential(
-            nn.Linear(1280, 512,bias=False),
-            nn.GELU(),
-            nn.Linear(512, d_model,bias=False),
-        )
+        # # ESM-2 projection: 1280 → 512 → 256
+        # self.seq_embed = nn.Sequential(
+        #     nn.Linear(1280, 512,bias=False),
+        #     nn.GELU(),
+        #     nn.Linear(512, d_model,bias=False),
+        # )
 
         # Atom37 coordinates → residue embedding: 111 → 256 → 256
         self.struc_embed = nn.Sequential(
@@ -283,8 +283,8 @@ class CouplingTransformer(nn.Module):
             head_dim=64,
         )
 
-        # MHT atom embedding projection: 512 → 256
-        self.mht_proj = nn.Linear(512, d_model, bias=False)
+        # # MHT atom embedding projection: 512 → 256
+        # self.mht_proj = nn.Linear(512, d_model, bias=False)
 
         # Three log-scales and three shifts per atom
         self.out_head = RegressionHead(d_model, output_dim=6)
@@ -295,10 +295,10 @@ class CouplingTransformer(nn.Module):
 
     def forward(
         self,
-        esm: Tensor,            # [B, L, 1280]
+        esm: Tensor,            # [B, L, 256]
         coords: Tensor,         # [B, L, 37, 3]
-        templates: Tensor,      # [B, K, L, 576]
-        mht: Tensor,            # [B, L, 37, 512]
+        templates: Tensor,      # [B, K, L, 640]
+        mht: Tensor,            # [B, L, 37, 256]
         active_mask: Tensor,    # [B, L], True = updated residue
         pad_mask: Tensor,       # [B, L], True = padded residue
         dof_mask: Tensor,       # [B, L, 37, 3], True = valid DOF
@@ -312,7 +312,7 @@ class CouplingTransformer(nn.Module):
         )
 
         # 2. Project sequence and structural embeddings
-        x_seq = self.seq_embed(esm)                         # [B, L, 256]
+        x_seq = esm # [B, L, 256]
         x_struc = self.struc_embed(
             frozen_coords.flatten(-2)
         )                                                  # [B, L, 256]
@@ -340,10 +340,7 @@ class CouplingTransformer(nn.Module):
         ).squeeze(1)                                       # [M, 256]
 
         # 7. Broadcast residue embeddings and add MHT embeddings
-        x_atom = (
-            x_active.unsqueeze(1)
-            + self.mht_proj(mht[active])
-        )                                                  # [M, 37, 256]
+        x_atom = x_active.unsqueeze(1) + mht[active]       # [M, 37, 256]
 
         # 8. Shared atom-wise regression head
         params = self.out_head(x_atom)                     # [M, 37, 6]
@@ -423,9 +420,9 @@ class CouplingLayer(nn.Module):
     def forward(
         self,
         x: Tensor,              # [B, L, 37, 3]
-        esm: Tensor,            # [B, L, 1280]
+        esm: Tensor,            # [B, L, 256]
         templates: Tensor,      # [B, K, L, 640]
-        mht: Tensor,            # [B, L, 37, 512]
+        mht: Tensor,            # [B, L, 37, 256]
         pad_mask: Tensor,       # [B, L]
         dof_mask: Tensor,       # [B, L, 37, 3]
     ) -> tuple[Tensor, Tensor]:
@@ -494,9 +491,9 @@ class BigBlock(nn.Module):
     def forward(
         self,
         x: Tensor,              # [B, L, 37, 3]
-        esm: Tensor,            # [B, L, 1280]
+        esm: Tensor,            # [B, L, 256]
         templates: Tensor,      # [B, K, L, 640]
-        mht: Tensor,            # [B, L, 37, 512]
+        mht: Tensor,            # [B, L, 37, 256]
         pad_mask: Tensor,       # [B, L]
         dof_mask: Tensor,       # [B, L, 37, 3]
     ) -> tuple[Tensor, Tensor]:
@@ -545,7 +542,15 @@ class ProteinRealNVP(nn.Module):
     def __init__(self, d_model: int = 256, n_heads: int = 8,
                  n_big_blocks: int = 8, n_layers: int = 3):
         super().__init__()
+        # Shared ESM-2 projection
+        self.seq_embed = nn.Sequential(
+                        nn.Linear(1280, 512, bias=False),
+                        nn.GELU(),
+                        nn.Linear(512, d_model, bias=False),
+                        )
 
+        # Shared MHT projection
+        self.mht_proj = nn.Linear(512, d_model, bias=False)
         self.blocks = nn.ModuleList([
             BigBlock(
                 d_model=d_model,
@@ -567,7 +572,8 @@ class ProteinRealNVP(nn.Module):
 
         # Training: structure → Gaussian noise
         log_det = x.new_zeros(x.shape[0], dtype=torch.float32)
-
+        esm = self.seq_embed(esm)    # [B, L, 256]
+        mht = self.mht_proj(mht)    # [B, L, 37, 256]
         for block in self.blocks:
             x, ld = block(
                 x, esm, templates, mht, pad_mask, dof_mask
@@ -624,7 +630,8 @@ class ProteinRealNVP(nn.Module):
 
         # Inference: Gaussian noise → structure
         log_det = z.new_zeros(z.shape[0], dtype=torch.float32)
-
+        esm = self.seq_embed(esm)    # [B, L, 256]
+        mht = self.mht_proj(mht)    # [B, L, 37, 256]
         for block in reversed(self.blocks):
             z, ld = block.inverse(
                 z, esm, templates, mht, pad_mask, dof_mask
