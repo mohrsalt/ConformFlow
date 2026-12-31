@@ -85,14 +85,14 @@ class CrossAttention(nn.Module):
         inner_dim = n_heads * head_dim
 
         self.q_proj = nn.Linear(d_model, inner_dim, bias=False)
-        self.k_proj = nn.Linear(d_model, inner_dim, bias=False)
-        self.v_proj = nn.Linear(d_model, inner_dim, bias=False)
+        self.k_proj = nn.Linear(640, inner_dim, bias=False)
+        self.v_proj = nn.Linear(640, inner_dim, bias=False)
 
         self.out_proj = nn.Linear(inner_dim, d_model)
 
     def forward(self, x: Tensor, templates: Tensor) -> Tensor:
         # x:         [B, N, 256]
-        # templates: [B, N, K, 256]
+        # templates: [B, N, K, 640]
 
         B, N, K, _ = templates.shape
         H = self.n_heads
@@ -249,35 +249,116 @@ class TransformerStack(nn.Module):
 
 
 class CouplingTransformer(nn.Module):
-    """Predicts per-residue (log_scale, shift) for the active residues."""
+    
 
-    def __init__(self, d_model: int, n_heads: int, n_layers: int,
-                 coord_dim: int, seq_embed: nn.Embedding,
-                 bias: bool = False, qk_layernorm: bool = True) -> None:
+    def __init__(self, d_model: int = 256, n_heads: int = 8,
+                 n_layers: int = 3,
+                 bias: bool = False, qk_layernorm: bool = True):
         super().__init__()
-        self.coord_dim   = coord_dim
-        self.transformer = TransformerStack(d_model, n_heads, n_layers, bias, qk_layernorm)
-        self.seq_embed   = seq_embed
+
+        # ESM-2 projection: 1280 → 512 → 256
+        self.seq_embed = nn.Sequential(
+            nn.Linear(1280, 512),
+            nn.GELU(),
+            nn.Linear(512, d_model),
+        )
+
+        # Atom37 coordinates → residue embedding: 111 → 256 → 256
         self.struc_embed = nn.Sequential(
-            nn.Linear(coord_dim, d_model, bias=bias),
+            nn.Linear(37 * 3, d_model, bias=bias),
             nn.GELU(),
             nn.LayerNorm(d_model),
             nn.Linear(d_model, d_model, bias=bias),
         )
-        self.out_head = RegressionHead(d_model, coord_dim * 2)
+
+        # Three joint self-attention blocks
+        self.transformer = TransformerStack(
+            d_model, n_heads, n_layers, bias, qk_layernorm
+        )
+
+        # One AF2-style template pointwise attention block
+        self.cross_attention = CrossAttentionBlock(
+            d_model=d_model,
+            n_heads=4,
+            head_dim=64,
+        )
+
+        # MHT atom embedding projection: 512 → 256
+        self.mht_proj = nn.Linear(512, d_model, bias=False)
+
+        # Three log-scales and three shifts per atom
+        self.out_head = RegressionHead(d_model, output_dim=6)
+
+        # Initialize coupling transformation at identity
         nn.init.zeros_(self.out_head[-1].weight)
         nn.init.zeros_(self.out_head[-1].bias)
 
-    def forward(self, seq: Tensor, coords: Tensor,
-                active_mask: Tensor, pad_mask: Tensor) -> tuple[Tensor, Tensor]:
-        frozen_coords = coords * (~active_mask).unsqueeze(-1).float()
-        x_seq   = self.seq_embed(seq.clamp(0, N_AA_TOKENS - 1))
-        x_struc = self.struc_embed(frozen_coords)
-        out     = self.transformer(x_seq, x_struc, active_mask, pad_mask)
-        params    = self.out_head(out)
-        log_scale = params[..., :self.coord_dim]
-        shift     = params[..., self.coord_dim:]
-        return log_scale, shift
+    def forward(
+        self,
+        esm: Tensor,            # [B, L, 1280]
+        coords: Tensor,         # [B, L, 37, 3]
+        templates: Tensor,      # [B, K, L, 576]
+        mht: Tensor,            # [B, L, 37, 512]
+        active_mask: Tensor,    # [B, L], True = updated residue
+        pad_mask: Tensor,       # [B, L], True = padded residue
+        dof_mask: Tensor,       # [B, L, 37, 3], True = valid DOF
+    ) -> tuple[Tensor, Tensor]:
+
+        # 1. Mask active residues, padding and invalid coordinates
+        fixed_mask = ~active_mask & ~pad_mask
+
+        frozen_coords = coords.masked_fill(
+            ~(fixed_mask[..., None, None] & dof_mask), 0.0
+        )
+
+        # 2. Project sequence and structural embeddings
+        x_seq = self.seq_embed(esm)                         # [B, L, 256]
+        x_struc = self.struc_embed(
+            frozen_coords.flatten(-2)
+        )                                                  # [B, L, 256]
+
+        # 3. Three joint self-attention blocks
+        x_struc = self.transformer(
+            x_seq, x_struc, active_mask, pad_mask
+        )                                                  # [B, L, 256]
+
+        # 4. Select valid active residues across the batch
+        active = active_mask & ~pad_mask
+
+        # M = total active residues across all proteins
+        x_active = x_struc[active]                         # [M, 256]
+
+        # 5. Gather corresponding K ProtFormer embeddings
+        templates = templates.transpose(1, 2)              # [B, L, K, 640]
+        templates = templates[active]                      # [M, K, 640]
+
+        # 6. Residue-wise template cross-attention
+        # Each active residue attends only to its K templates
+        x_active = self.cross_attention(
+            x_active.unsqueeze(1),                         # [M, 1, 256]
+            templates.unsqueeze(1),                        # [M, 1, K, 640]
+        ).squeeze(1)                                       # [M, 256]
+
+        # 7. Broadcast residue embeddings and add MHT embeddings
+        x_atom = (
+            x_active.unsqueeze(1)
+            + self.mht_proj(mht[active])
+        )                                                  # [M, 37, 256]
+
+        # 8. Shared atom-wise regression head
+        params = self.out_head(x_atom)                     # [M, 37, 6]
+
+        # 9. Restore original batch and residue dimensions
+        all_params = params.new_zeros(*coords.shape[:-1], 6)
+        all_params[active] = params                        # [B, L, 37, 6]
+
+        log_scale, shift = all_params.chunk(2, dim=-1)
+
+        # 10. Exclude invalid atoms and six rigid-body DOFs
+        log_scale = log_scale.masked_fill(~dof_mask, 0.0)
+        shift = shift.masked_fill(~dof_mask, 0.0)
+
+        return log_scale, shift                            # [B, L, 37, 3] each
 
 
 class CouplingLayer(nn.Module):
