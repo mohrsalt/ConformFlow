@@ -1,31 +1,4 @@
-"""
-ConformFlow architecture and Lightning modules.
 
-Single self-contained module exposing the three classes the rest of the
-codebase imports:
-
-  * ``ProteinRealNVP`` -- the sequence-conditioned affine RealNVP flow,
-    built from dual-stream Transformer coupling networks.
-  * ``ConformFlowAutoencoder`` -- Lightning wrapper around the
-    frozen-both ESM3 structure autoencoder (frozen pretrained encoder
-    + decoder, trainable adapter MLPs to a continuous M-dim latent).
-  * ``ConformFlowLatentNF`` -- Lightning wrapper around the
-    ``ProteinRealNVP`` flow, trained by exact maximum likelihood on
-    precomputed latents.
-
-Each Lightning module's ``training_step`` consumes a clean batch dict:
-
-  ConformFlowAutoencoder : ``{"coords": (B, L, 3, 3), "seq": (B, L)}``
-  ConformFlowLatentNF    : ``{"latent": (B, L, M),    "seq": (B, L)}``
-
-Padded residues use ``PAD_TOKEN = 20``.
-
-External deps for the AE module:
-  - ``esm`` package (FrozenBothAutoencoder model + the four Stage-1
-    reconstruction losses).
-For the NF module:
-  - ``custom_rotary.RotaryEmbedding`` (rotary positional embeddings).
-"""
 
 from __future__ import annotations
 
@@ -47,7 +20,7 @@ from custom_rotary import RotaryEmbedding
 # ──────────────────────────────────────────────────────────────────────────────
 
 PAD_TOKEN: int   = 20    # AA index 20 is reserved for padding
-N_AA_TOKENS: int = 21    # 0..19 amino acids + PAD
+
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -90,7 +63,80 @@ def gelu_ln_ffn(d_model: int, expansion_ratio: float, bias: bool) -> nn.Sequenti
         nn.GELU(), nn.Linear(h, d_model, bias=bias),
     )
 
+class CrossAttention(nn.Module):
+    """
+    AlphaFold2 Algorithm 17: Template pointwise attention.
+    Adapted from residue-pair level to residue level.
 
+    B: batch size
+    N: number of active residues
+    K: number of templates
+    H: number of attention heads
+    C: dimension per head
+    """
+
+    def __init__(self, d_model: int = 256, n_heads: int = 4,
+                 head_dim: int = 64):
+        super().__init__()
+
+        self.n_heads = n_heads
+        self.head_dim = head_dim
+
+        inner_dim = n_heads * head_dim
+
+        self.q_proj = nn.Linear(d_model, inner_dim, bias=False)
+        self.k_proj = nn.Linear(d_model, inner_dim, bias=False)
+        self.v_proj = nn.Linear(d_model, inner_dim, bias=False)
+
+        self.out_proj = nn.Linear(inner_dim, d_model)
+
+    def forward(self, x: Tensor, templates: Tensor) -> Tensor:
+        # x:         [B, N, 256]
+        # templates: [B, N, K, 256]
+
+        B, N, K, _ = templates.shape
+        H = self.n_heads
+        C = self.head_dim
+
+        # Algorithm 17, line 1
+        q = self.q_proj(x).reshape(B, N, H, C)
+
+        # Algorithm 17, line 2
+        k = self.k_proj(templates).reshape(B, N, K, H, C)
+        v = self.v_proj(templates).reshape(B, N, K, H, C)
+
+        # Algorithm 17, line 3
+        scores = torch.einsum("bnhc,bnkhc->bnhk", q, k)
+        scores = scores / (C ** 0.5)
+
+        attn = torch.softmax(scores, dim=-1)  # [B, N, H, K]
+
+        # Algorithm 17, line 4
+        out = torch.einsum("bnhk,bnkhc->bnhc", attn, v)
+
+        # Algorithm 17, line 5
+        out = out.reshape(B, N, H * C)
+        out = self.out_proj(out)
+
+        # Algorithm 17, line 6
+        return out  # [B, N, 256]
+
+
+class CrossAttentionBlock(nn.Module):
+    """
+    Algorithm 17 with an external residual connection.
+    The residual addition is outside Algorithm 17 itself.
+    """
+
+    def __init__(self, d_model: int = 256, n_heads: int = 4,
+                 head_dim: int = 64):
+        super().__init__()
+
+        self.attn = CrossAttention(d_model, n_heads, head_dim)
+
+    def forward(self, x: Tensor, templates: Tensor) -> Tensor:
+        return x + self.attn(x, templates)
+     
 # Dual-stream attention -------------------------------------------------------
 
 class MultiHeadAttention(nn.Module):
