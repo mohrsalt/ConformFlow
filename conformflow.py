@@ -446,9 +446,9 @@ class CouplingLayer(nn.Module):
     def inverse(
         self,
         y: Tensor,              # [B, L, 37, 3]
-        esm: Tensor,            # [B, L, 1280]
+        esm: Tensor,            # [B, L, 256]
         templates: Tensor,      # [B, K, L, 640]
-        mht: Tensor,            # [B, L, 37, 512]
+        mht: Tensor,            # [B, L, 37, 256]
         pad_mask: Tensor,       # [B, L]
         dof_mask: Tensor,       # [B, L, 37, 3]
     ) -> tuple[Tensor, Tensor]:
@@ -512,9 +512,9 @@ class BigBlock(nn.Module):
     def inverse(
         self,
         y: Tensor,              # [B, L, 37, 3]
-        esm: Tensor,            # [B, L, 1280]
+        esm: Tensor,            # [B, L, 256]
         templates: Tensor,      # [B, K, L, 640]
-        mht: Tensor,            # [B, L, 37, 512]
+        mht: Tensor,            # [B, L, 37, 256]
         pad_mask: Tensor,       # [B, L]
         dof_mask: Tensor,       # [B, L, 37, 3]
     ) -> tuple[Tensor, Tensor]:
