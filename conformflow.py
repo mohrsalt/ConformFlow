@@ -676,92 +676,211 @@ class ProteinRealNVP(nn.Module):
 #  (exact-likelihood training of the RealNVP flow over precomputed latents)  #
 #                                                                            #
 # ════════════════════════════════════════════════════════════════════════════
+from coordinates import get_dof_mask, SCALE
+
 
 class ConformFlowLatentNF(pl.LightningModule):
-    """Sequence-conditioned latent normalising flow.
-
-    Trains a ``ProteinRealNVP`` by exact maximum likelihood on
-    precomputed encoder latents (assumed already encoded with
-    ``ConformFlowAutoencoder``'s encoder). No autoencoder is loaded
-    here.
-
-    Batch format
-    ------------
-    ``training_step`` expects ``{"latent": (B, L, M), "seq": (B, L)}``.
-    Padded residues carry ``seq == 20`` and are zeroed in the latent.
-    """
+    """Conditional normalizing flow over local Cartesian coordinates."""
 
     def __init__(
         self,
-        latent_dim:    int,
-        d_model:       int   = 256,
-        n_heads:       int   = 8,
-        n_big_blocks:  int   = 12,
-        n_layers:      int   = 4,
-        lr:            float = 1e-4,
-        weight_decay:  float = 1e-5,
-        warmup_steps:  int   = 500,
-        n_res:         int   = 512,
-    ) -> None:
+        d_model: int = 256,
+        n_heads: int = 8,
+        n_big_blocks: int = 8,
+        n_layers: int = 3,
+        lr: float = 1e-4,
+        weight_decay: float = 1e-5,
+        warmup_steps: int = 500,
+    ):
         super().__init__()
         self.save_hyperparameters()
+
         self.flow = ProteinRealNVP(
-            n_res=n_res, coord_dim=latent_dim,
-            d_model=d_model, n_heads=n_heads,
-            n_big_blocks=n_big_blocks, n_layers=n_layers,
+            d_model=d_model,
+            n_heads=n_heads,
+            n_big_blocks=n_big_blocks,
+            n_layers=n_layers,
         )
-        self._latent_dim = latent_dim
 
-    def _compute_loss(self, z: Tensor, seq: Tensor, prefix: str) -> Tensor:
-        pad_mask = seq == PAD_TOKEN
-        # zero out padded positions defensively.
-        z = z * (~pad_mask).float().unsqueeze(-1)
+    @staticmethod
+    def preprocess(coords: Tensor, dof_mask: Tensor) -> Tensor:
+        """Convert Cartesian coordinates in Å to flow inputs."""
 
-        log_prob = self.flow.log_prob(z, seq, pad_mask)
-        n_valid  = (~pad_mask).float().sum(-1).mean().clamp(min=1)
-        nll      = -log_prob.mean() / n_valid
+        # 1. Centre on the first residue's Cα
+        origin = coords[:, 0, 1, :]                         # [B, 3]
+        coords = coords - origin[:, None, None, :]
 
-        # diagnostics
-        valid = (~pad_mask).float().unsqueeze(-1)
-        n_v   = valid.sum().clamp(min=1)
-        z_mean   = (z * valid).sum() / (n_v * self._latent_dim)
-        z_sq     = (z.pow(2) * valid).sum() / (n_v * self._latent_dim)
-        z_std    = (z_sq - z_mean.pow(2)).clamp(min=0).sqrt()
-        z_absmax = (z * valid).abs().max()
+        # 2. Construct a protein-wide frame using Gram–Schmidt
+        N = coords[:, 0, 0, :]
+        C = coords[:, 0, 2, :]
 
-        on_step = (prefix == "train")
-        for k, v in [("nll", nll), ("total", nll),
-                     ("z_mean", z_mean), ("z_std", z_std), ("z_absmax", z_absmax)]:
-            self.log(f"{prefix}/{k}", v, prog_bar=True,
-                     on_step=on_step, on_epoch=True, sync_dist=True)
+        e1 = F.normalize(N, dim=-1)
+
+        projection = (C * e1).sum(dim=-1, keepdim=True)
+        e2 = F.normalize(C - projection * e1, dim=-1)
+
+        e3 = torch.linalg.cross(e1, e2, dim=-1)
+
+        frame = torch.stack([e1, e2, e3], dim=-1)          # [B, 3, 3]
+
+        # 3. Rotate all atoms into the local frame
+        x = torch.einsum("blij,bjk->blik", coords, frame)
+
+        # 4. Scale coordinates by 16 Å
+        x = x / SCALE
+
+        # 5. Log-transform the two strictly positive coordinates
+        x[:, 0, 0, 0] = torch.log(x[:, 0, 0, 0])          # N_x
+        x[:, 0, 2, 1] = torch.log(x[:, 0, 2, 1])          # C_y
+
+        # 6. Zero invalid atoms and six rigid-body DOFs
+        return x.masked_fill(~dof_mask, 0.0)
+
+    @staticmethod
+    def postprocess(x: Tensor, dof_mask: Tensor) -> Tensor:
+        """Restore local Cartesian coordinates in Å."""
+
+        coords = x.clone()
+
+        # Undo log transformations
+        coords[:, 0, 0, 0] = torch.exp(x[:, 0, 0, 0])
+        coords[:, 0, 2, 1] = torch.exp(x[:, 0, 2, 1])
+
+        # Undo scaling
+        coords = coords * SCALE
+
+        return coords.masked_fill(~dof_mask, 0.0)
+
+    @staticmethod
+    def coordinate_log_det(x: Tensor, dof_mask: Tensor) -> Tensor:
+        """Forward preprocessing correction for physical log density.
+
+        x contains scaled, log-transformed local coordinates.
+        Global translation and rotation are integrated out.
+        """
+
+        n_dims = dof_mask.sum(dim=(1, 2, 3)).float()        # 3N - 6
+
+        # Recover log distances in Å
+        log_x_N = x[:, 0, 0, 0].float() + math.log(SCALE)
+        log_y_C = x[:, 0, 2, 1].float() + math.log(SCALE)
+
+        # Scaling of the remaining D-2 coordinates
+        log_det_scale = -(n_dims - 2) * math.log(SCALE)
+
+        # Log transformation of N_x and C_y
+        log_det_log = -log_x_N - log_y_C
+
+        # Rigid-motion volume factor: x_N² * y_C
+        log_det_frame = -2 * log_x_N - log_y_C
+
+        return log_det_scale + log_det_log + log_det_frame
+
+    def _compute_loss(self, batch: dict, prefix: str) -> Tensor:
+
+        coords = batch["coords"].float()
+        esm = batch["esm2"].float()
+        templates = batch["templates"].float()
+        mht = batch["mht"].float()
+
+        pad_mask = ~batch["residue_mask"].bool()
+        atom_mask = batch["atom_mask"].bool()
+        atom_mask = atom_mask & ~pad_mask.unsqueeze(-1)
+
+        dof_mask = get_dof_mask(atom_mask)
+
+        # Coordinate preprocessing in full precision
+        with torch.autocast(device_type=coords.device.type, enabled=False):
+            x = self.preprocess(coords, dof_mask)
+            coord_ld = self.coordinate_log_det(x, dof_mask)
+
+        # Structure → Gaussian noise
+        z, flow_ld = self.flow(
+            x, esm, templates, mht, pad_mask, dof_mask
+        )
+
+        # Exact log density including coordinate corrections
+        log_pz = self.flow.base_log_prob(z, dof_mask)
+        log_q = log_pz + flow_ld + coord_ld
+
+        # Negative log-likelihood per valid coordinate dimension
+        n_dims = dof_mask.sum(dim=(1, 2, 3)).float()
+        nll = -(log_q / n_dims).mean()
+
+        # Gaussian diagnostics
+        with torch.no_grad():
+            valid_z = z[dof_mask].float()
+
+            metrics = {
+                "nll": nll,
+                "total": nll,
+                "z_mean": valid_z.mean(),
+                "z_std": valid_z.std(unbiased=False),
+                "z_absmax": valid_z.abs().max(),
+            }
+
+        for name, value in metrics.items():
+            self.log(
+                f"{prefix}/{name}",
+                value,
+                prog_bar=True,
+                on_step=(prefix == "train"),
+                on_epoch=True,
+                sync_dist=True,
+                batch_size=coords.shape[0],
+            )
+
         return nll
 
     def training_step(self, batch: dict, batch_idx: int) -> Tensor:
-        return self._compute_loss(batch["latent"].float(),
-                                  batch["seq"].long(), "train")
+        return self._compute_loss(batch, "train")
 
-    def validation_step(self, batch: dict, batch_idx: int,
-                        dataloader_idx: int = 0) -> None:
-        self._compute_loss(batch["latent"].float(),
-                           batch["seq"].long(), "val")
+    def validation_step(
+        self,
+        batch: dict,
+        batch_idx: int,
+        dataloader_idx: int = 0,
+    ) -> None:
+        self._compute_loss(batch, "val")
 
-    def on_load_checkpoint(self, checkpoint):
-        """Strip frozen-encoder weights when resuming from a legacy
-        encoder-in-the-loop checkpoint. The flow-only architecture is
-        compatible; only the optimizer state for the flow is reused.
-        """
-        sd = checkpoint.get("state_dict", {})
-        stripped = [k for k in list(sd.keys()) if k.startswith("encoder.")]
-        for k in stripped:
-            del sd[k]
-        if stripped:
-            print(f"[resume] stripped {len(stripped)} encoder.* keys from the "
-                  f"checkpoint (this module has no encoder).")
+    @torch.no_grad()
+    def sample(self, batch: dict) -> tuple[Tensor, Tensor]:
+        """Generate conformations and their corrected log densities."""
+
+        esm = batch["esm2"].float()
+        templates = batch["templates"].float()
+        mht = batch["mht"].float()
+
+        pad_mask = ~batch["residue_mask"].bool()
+        atom_mask = batch["atom_mask"].bool()
+        atom_mask = atom_mask & ~pad_mask.unsqueeze(-1)
+
+        dof_mask = get_dof_mask(atom_mask)
+
+        # Gaussian noise → preprocessed coordinates
+        x, log_q = self.flow.sample(
+            esm, templates, mht, pad_mask, dof_mask
+        )
+
+        with torch.autocast(device_type=x.device.type, enabled=False):
+
+            # Apply the same density correction as during training
+            log_q = log_q + self.coordinate_log_det(x.float(), dof_mask)
+
+            # Restore local Cartesian coordinates in Å
+            coords = self.postprocess(x.float(), dof_mask)
+
+        return coords, log_q  # [B, L, 37, 3], [B]
 
     def configure_optimizers(self):
-        opt = torch.optim.AdamW(self.parameters(), lr=self.hparams.lr,
-                                betas=(0.9, 0.95),
-                                weight_decay=self.hparams.weight_decay)
+
+        opt = torch.optim.AdamW(
+            self.parameters(),
+            lr=self.hparams.lr,
+            betas=(0.9, 0.95),
+            weight_decay=self.hparams.weight_decay,
+        )
+
         warmup = self.hparams.warmup_steps
 
         def lr_lambda(step):
@@ -770,5 +889,11 @@ class ConformFlowLatentNF(pl.LightningModule):
             return 1.0
 
         sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
-        return {"optimizer": opt,
-                "lr_scheduler": {"scheduler": sched, "interval": "step"}}
+
+        return {
+            "optimizer": opt,
+            "lr_scheduler": {
+                "scheduler": sched,
+                "interval": "step",
+            },
+        }
