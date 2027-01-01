@@ -878,11 +878,11 @@ class ConformFlowLatentNF(pl.LightningModule):
 
             # Apply the same density correction as during training
             log_q = log_q + self.coordinate_log_det(x.float(), dof_mask)
-            if ((coords[:, 0, 0, 0] * coords[:, 0, 2, 1]) < 1e-6).any():
-              raise ValueError("Degenerate generated backbone frame")
+            
             # Restore local Cartesian coordinates in Å
             coords = self.postprocess(x.float(), dof_mask)
-
+            if ((coords[:, 0, 0, 0] * coords[:, 0, 2, 1]) < 1e-6).any():
+              raise ValueError("Degenerate generated backbone frame")
         return coords, log_q  # [B, L, 37, 3], [B]
 
     def configure_optimizers(self):
