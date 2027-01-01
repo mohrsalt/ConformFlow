@@ -720,7 +720,11 @@ class ConformFlowLatentNF(pl.LightningModule):
         # 2. Construct a protein-wide frame using Gram–Schmidt
         N = coords[:, 0, 0, :]
         C = coords[:, 0, 2, :]
+        cross = torch.linalg.cross(N, C, dim=-1)
 
+        if (torch.linalg.norm(cross, dim=-1) < 1e-6).any():
+          raise ValueError("Degenerate first-residue backbone frame")
+          
         e1 = F.normalize(N, dim=-1)
 
         projection = (C * e1).sum(dim=-1, keepdim=True)
@@ -793,7 +797,8 @@ class ConformFlowLatentNF(pl.LightningModule):
         pad_mask = ~batch["residue_mask"].bool()
         atom_mask = batch["atom_mask"].bool()
         atom_mask = atom_mask & ~pad_mask.unsqueeze(-1)
-
+        if not atom_mask[:, 0, :3].all():
+          raise ValueError("First residue requires N, CA and C")
         dof_mask = get_dof_mask(atom_mask)
 
         # Coordinate preprocessing in full precision
@@ -873,7 +878,8 @@ class ConformFlowLatentNF(pl.LightningModule):
 
             # Apply the same density correction as during training
             log_q = log_q + self.coordinate_log_det(x.float(), dof_mask)
-
+            if ((coords[:, 0, 0, 0] * coords[:, 0, 2, 1]) < 1e-6).any():
+              raise ValueError("Degenerate generated backbone frame")
             # Restore local Cartesian coordinates in Å
             coords = self.postprocess(x.float(), dof_mask)
 
